@@ -1,0 +1,9 @@
+tema,respuesta
+proceso,"Las solicitudes de refacciones críticas se hacen en este chat con tu código de usuario (formato AP-0000). El agente cotiza con los proveedores activos del padrón, arma la matriz de selección y prepara la orden de compra; el Jefe de Compras la aprueba antes de enviarla."
+aprobacion,"Toda orden de compra requiere la aprobación del Jefe de Compras, sin importar el monto. Ninguna orden se envía al proveedor sin aprobación."
+montos,"Este flujo solo emite órdenes de compra de hasta $10,000 USD. Montos mayores requieren además la firma del Gerente de Planta y se tramitan directamente con Compras."
+urgencias,"Prioridad Crítica: equipo parado o riesgo de seguridad, se atiende en menos de 4 horas. Alta: equipo degradado, 24 horas. Media: mantenimiento preventivo, 72 horas."
+proveedores,"Solo se cotiza con proveedores activos del padrón. Para dar de alta un proveedor nuevo escribe a compras@apra-demo.mx con su constancia fiscal y catálogo."
+seleccion,"Criterios de selección: precio 40 %, tiempo de entrega 35 % y confiabilidad del proveedor 25 %. Si un precio difiere más de 15 % del precio histórico, la cotización se marca y requiere revisión."
+horario,"Compras atiende de lunes a viernes de 8:00 a 17:00 h. Fuera de ese horario, el Jefe de Compras de guardia aprueba desde Slack."
+contacto,"Compras: extensión 2040 · compras@apra-demo.mx · Jefe de Compras de guardia en el canal #aprobaciones de Slack."

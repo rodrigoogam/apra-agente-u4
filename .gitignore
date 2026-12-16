@@ -1,0 +1,21 @@
+# Llaves y configuración local: NUNCA se suben
+.env
+
+# Entorno virtual de Python
+.venv/
+venv/
+
+# Memoria persistente del agente (checkpointer y store)
+*.sqlite
+*.sqlite-*
+*.db
+
+# Archivos generados por Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Sistema operativo y editor
+.DS_Store
+Thumbs.db
+.vscode/

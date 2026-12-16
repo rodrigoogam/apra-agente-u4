@@ -1,0 +1,10 @@
+refaccion,proveedor,precio,moneda,entrega_h,confiabilidad,precio_historico_usd
+bomba-hidraulica-50hp,Suministros Hidráulicos del Bajío,4850,USD,24,95,4900
+bomba-hidraulica-50hp,Mantenimiento y Servicios ProParts,4420,USD,72,90,4900
+bomba-hidraulica-50hp,Tornillería Industrial del Norte,5900,USD,48,92,4900
+servomotor-kuka-kr16,Robotec México,152000,MXN,48,93,8000
+servomotor-kuka-kr16,Automation Supply Co.,8100,USD,96,88,8000
+servomotor-kuka-kr16,Industrias KR Partes,7900,USD,120,85,8000
+valvula-proporcional-dn50,Hidroval,1180,USD,24,90,1250
+valvula-proporcional-dn50,Fluidos del Centro,24500,MXN,36,94,1250
+valvula-proporcional-dn50,Válvulas Express,1650,USD,12,80,1250

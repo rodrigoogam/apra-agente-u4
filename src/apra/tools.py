@@ -1,0 +1,120 @@
+"""Herramientas que ve el modelo (solo lectura).
+
+Cada herramienta tiene:
+  - un nombre (el de la función),
+  - un docstring que el modelo LEE para decidir cuándo usarla,
+  - un esquema de entrada (Pydantic) que valida lo que manda el modelo.
+
+Las acciones irreversibles (crear_oc, enviar_oc) NO están aquí: se agregan
+junto con el grafo, detrás de la aprobación humana.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from typing import Literal, Optional
+
+import httpx
+from langchain_core.tools import tool
+from pydantic import BaseModel, Field
+
+from apra.datos import cargar_csv
+from apra.matriz import EntradaMatriz, calcular_matriz
+
+log = logging.getLogger(__name__)
+
+# ---------------- Servicio externo: API Frankfurter ----------------
+FRANKFURTER_URL = "https://api.frankfurter.dev/v1/latest"
+TIMEOUT_S = 5.0        # no esperar para siempre
+REINTENTOS = 3         # igual que Retry On Fail de n8n
+ESPERA_S = 2.0         # 3 × 2,000 ms
+TC_MIN, TC_MAX = 15.0, 25.0  # guardrail: rango razonable MXN por USD
+
+
+def obtener_tipo_cambio() -> Optional[float]:
+    """Consulta MXN por USD. Regresa None si la API falla o el valor es absurdo."""
+    for intento in range(1, REINTENTOS + 1):
+        try:
+            r = httpx.get(
+                FRANKFURTER_URL,
+                params={"base": "USD", "symbols": "MXN"},
+                timeout=TIMEOUT_S,
+            )
+            r.raise_for_status()                 # 4xx / 5xx -> excepción
+            tc = float(r.json()["rates"]["MXN"])
+        except (httpx.HTTPError, KeyError, ValueError, TypeError) as e:
+            log.warning("Frankfurter falló (intento %d/%d): %s", intento, REINTENTOS, e)
+            if intento < REINTENTOS:
+                time.sleep(ESPERA_S)
+            continue
+
+        if TC_MIN <= tc <= TC_MAX:
+            return tc
+        # Respuesta "exitosa" pero fuera de rango: no se reintenta ni se usa
+        log.warning("Tipo de cambio fuera de rango (%.4f); se descarta.", tc)
+        return None
+    return None
+
+
+# ---------------- Esquemas de entrada ----------------
+class EntradaUsuario(BaseModel):
+    codigo: str = Field(
+        pattern=r"^AP-\d{4}$",
+        description="Código del solicitante con formato AP-0000, por ejemplo AP-1002.",
+    )
+
+
+TemaPolitica = Literal[
+    "proceso", "aprobacion", "montos", "urgencias",
+    "proveedores", "seleccion", "horario", "contacto",
+]
+
+
+class EntradaPolitica(BaseModel):
+    tema: TemaPolitica = Field(description="Tema de la política de compras a consultar.")
+
+
+# ---------------- Herramientas ----------------
+@tool(args_schema=EntradaUsuario)
+def validar_usuario(codigo: str) -> dict:
+    """Valida el código de un solicitante antes de cotizar o generar una orden de compra.
+
+    Úsala SIEMPRE que el usuario dé su código AP-0000 y antes de llamar a
+    cotizar_refaccion. Regresa solo los datos de ese usuario; nunca la lista.
+    """
+    for u in cargar_csv("usuarios"):
+        if u["codigo"] == codigo:
+            return {"valido": True, "codigo": codigo, "nombre": u["nombre"],
+                    "puesto": u["puesto"], "planta": u["planta"]}
+    return {"valido": False, "mensaje": f"El código {codigo} no está registrado."}
+
+
+@tool(args_schema=EntradaPolitica)
+def consultar_politica(tema: str) -> str:
+    """Responde dudas sobre la política de compras de APRA.
+
+    Úsala cuando pregunten por el proceso, aprobaciones, montos máximos,
+    prioridades/urgencias, alta de proveedores, criterios de selección,
+    horario o contacto de Compras. Responde solo con el texto de la política.
+    """
+    for fila in cargar_csv("politica"):
+        if fila["tema"] == tema:
+            return fila["respuesta"]
+    return "No tengo ese dato. Contacta a Compras: ext. 2040 · compras@apra-demo.mx"
+
+
+@tool(args_schema=EntradaMatriz)
+def cotizar_refaccion(refaccion: str, cantidad: int) -> dict:
+    """Cotiza una refacción con los proveedores del padrón y recomienda uno.
+
+    Consulta el tipo de cambio real (API Frankfurter), convierte precios en MXN
+    a USD y calcula la matriz 40 % precio / 35 % entrega / 25 % confiabilidad.
+    Úsala solo con un usuario ya validado. Copia la tabla tal cual: NO recalcules.
+    Si la respuesta trae la clave "resultado", es un aviso: díselo al usuario
+    y no ofrezcas generar la orden de compra.
+    """
+    tc = obtener_tipo_cambio()
+    return calcular_matriz(refaccion, cantidad, cargar_csv("proveedores"), tc)
+
+
+HERRAMIENTAS_LECTURA = [validar_usuario, consultar_politica, cotizar_refaccion]
