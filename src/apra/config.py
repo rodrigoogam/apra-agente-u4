@@ -9,5 +9,10 @@ load_dotenv(RAIZ / ".env")  # las llaves NUNCA van en el código
 
 MODELO_PRINCIPAL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 MODELO_RESPALDO = os.getenv("GEMINI_MODEL_RESPALDO", "gemini-3.5-flash-lite")
-RUTA_MEMORIA = RAIZ / "apra_memoria.sqlite"   # checkpointer (memoria de corto plazo)
+RUTA_MEMORIA = RAIZ / "apra_memoria.sqlite"   # checkpointer + store (memoria corta y larga)
 LIMITE_PASOS = 15                              # condición de paro: evita ciclos infinitos
+
+# Política de compras aplicada en código (guardrails de la OC)
+TOPE_OC_USD = 10_000.0          # montos mayores requieren firma del Gerente de Planta
+APROBADOR_AUTORIZADO = "AP-3001"  # Jefe de Compras: único que puede aprobar
+VENTANA_DUPLICADOS_H = 24       # no repetir la misma refacción del mismo usuario en 24 h

@@ -1,30 +1,40 @@
-"""Grafo de LangGraph del agente APRA (versión 3a: herramientas de solo lectura).
+"""Grafo de LangGraph del agente APRA (versión 3b: OC con aprobación humana).
 
-    START → agente ─┬─ ¿pidió herramienta? ─ sí → herramientas → actualizar_estado → agente
-                    └─ no → END
+START → agente ─┬─ herramienta de lectura → herramientas → actualizar_estado → agente
+                ├─ solicitar_oc → revisar_oc ─┬─ no pasa los controles → agente
+                │                             └─ pasa → aprobacion (interrupt) ─┬─ aprobada → registrar_oc → agente
+                │                                                               └─ rechazada → agente
+                └─ texto → END
 """
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal, Optional, TypedDict
 
 from langchain_core.messages import AIMessage, AnyMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
+from langgraph.store.base import BaseStore
+from langgraph.store.memory import InMemoryStore
+from langgraph.types import interrupt
+from pydantic import ValidationError
 
 from apra import config
 from apra.prompts import PROMPT_SISTEMA
-from apra.tools import HERRAMIENTAS_LECTURA
+from apra.tools import HERRAMIENTAS_LECTURA, EntradaSolicitudOC, solicitar_oc
 
-HERRAMIENTAS = HERRAMIENTAS_LECTURA
+HERRAMIENTAS_MODELO = HERRAMIENTAS_LECTURA + [solicitar_oc]  # lo que el modelo puede pedir
+NS_ORDENES = ("ordenes",)                                     # espacio del store: ("ordenes", codigo)
 
 
 # ---------------- Estado: solo lo necesario ----------------
 class EstadoAPRA(TypedDict):
-    messages: Annotated[list[AnyMessage], add_messages]  # la conversación (se agrega, no se reemplaza)
-    usuario: Optional[dict]      # resultado válido de validar_usuario
-    cotizacion: Optional[dict]   # última matriz calculada por código (+ refacción y cantidad)
+    messages: Annotated[list[AnyMessage], add_messages]  # la conversación
+    usuario: Optional[dict]        # resultado válido de validar_usuario
+    cotizacion: Optional[dict]     # última matriz calculada por código (+ refacción y cantidad)
+    oc_pendiente: Optional[dict]   # OC armada por código, esperando aprobación
 
 
 # ---------------- Modelo: Gemini con modelo de respaldo ----------------
@@ -34,14 +44,13 @@ def crear_modelo():
     def gemini(nombre):
         return ChatGoogleGenerativeAI(model=nombre, temperature=0, max_retries=2)
 
-    principal = gemini(config.MODELO_PRINCIPAL).bind_tools(HERRAMIENTAS)
-    respaldo = gemini(config.MODELO_RESPALDO).bind_tools(HERRAMIENTAS)
-    return principal.with_fallbacks([respaldo])  # si el principal falla, responde el respaldo
+    principal = gemini(config.MODELO_PRINCIPAL).bind_tools(HERRAMIENTAS_MODELO)
+    respaldo = gemini(config.MODELO_RESPALDO).bind_tools(HERRAMIENTAS_MODELO)
+    return principal.with_fallbacks([respaldo])
 
 
 # ---------------- Utilidades ----------------
 def _a_dict(contenido) -> Optional[dict]:
-    """El contenido de un ToolMessage llega como texto JSON; lo convierte en dict."""
     if isinstance(contenido, dict):
         return contenido
     try:
@@ -52,42 +61,55 @@ def _a_dict(contenido) -> Optional[dict]:
 
 
 def mensaje_error_herramienta(e: Exception) -> str:
-    """Convierte un error de herramienta (p. ej. validación de Pydantic) en un aviso para el modelo."""
     detalle = str(e).splitlines()[0][:200]
     return ("ERROR: los datos enviados a la herramienta no son válidos "
             f"({detalle}). Pide al usuario el dato correcto; no inventes ni corrijas valores.")
 
 
-# ---------------- Grafo ----------------
-def construir_grafo(modelo=None, checkpointer=None):
-    modelo = modelo or crear_modelo()
+def _ahora() -> datetime:
+    return datetime.now(timezone.utc)
 
+
+def _respuesta_oc(texto: str, tool_call_id: str) -> ToolMessage:
+    return ToolMessage(content=texto, name="solicitar_oc", tool_call_id=tool_call_id)
+
+
+def ordenes_de(store: BaseStore, codigo: str) -> list[dict]:
+    return [it.value for it in store.search(NS_ORDENES + (codigo,), limit=1000)]
+
+
+# ---------------- Grafo ----------------
+def construir_grafo(modelo=None, checkpointer=None, store: Optional[BaseStore] = None):
+    modelo = modelo or crear_modelo()
+    store = store if store is not None else InMemoryStore()
+
+    # --- Nodo: el modelo decide ---
     def agente(estado: EstadoAPRA) -> dict:
         contexto = PROMPT_SISTEMA
         if estado.get("usuario"):
             u = estado["usuario"]
             contexto += f"\nUsuario ya validado en esta conversación: {u['nombre']} ({u['codigo']})."
-        respuesta = modelo.invoke([SystemMessage(contexto)] + estado["messages"])
-        return {"messages": [respuesta]}
+        return {"messages": [modelo.invoke([SystemMessage(contexto)] + estado["messages"])]}
 
-    def debe_usar_herramienta(estado: EstadoAPRA) -> Literal["herramientas", "__end__"]:
-        """Enrutamiento condicional: si el modelo pidió herramientas, ejecútalas; si no, termina."""
-        ultimo = estado["messages"][-1]
-        return "herramientas" if getattr(ultimo, "tool_calls", None) else END
+    # --- Enrutamiento después del agente ---
+    def enrutar_agente(estado: EstadoAPRA) -> Literal["herramientas", "revisar_oc", "__end__"]:
+        llamadas = getattr(estado["messages"][-1], "tool_calls", None) or []
+        if not llamadas:
+            return END
+        if any(tc["name"] == "solicitar_oc" for tc in llamadas):
+            return "revisar_oc"
+        return "herramientas"
 
+    # --- Nodo: copia resultados de herramientas al estado ---
     def actualizar_estado(estado: EstadoAPRA) -> dict:
-        """Copia al estado los resultados que se usarán después (usuario y cotización)."""
-        mensajes = estado["messages"]
-        # Buscar hacia atrás los ToolMessage de este turno y el AIMessage que los pidió
         resultados, ai = [], None
-        for m in reversed(mensajes):
+        for m in reversed(estado["messages"]):
             if isinstance(m, ToolMessage):
                 resultados.append(m)
             elif isinstance(m, AIMessage):
                 ai = m
                 break
         args_por_id = {tc["id"]: tc["args"] for tc in (ai.tool_calls if ai else [])}
-
         cambios = {}
         for m in reversed(resultados):
             if getattr(m, "status", "success") == "error":
@@ -106,23 +128,117 @@ def construir_grafo(modelo=None, checkpointer=None):
                                              "cantidad": args.get("cantidad")}
         return cambios
 
+    # --- Nodo: guardrails en código ANTES de pedir aprobación ---
+    def revisar_oc(estado: EstadoAPRA) -> dict:
+        ai = estado["messages"][-1]
+        mensajes, llamada = [], None
+        for tc in ai.tool_calls:
+            if tc["name"] == "solicitar_oc" and llamada is None:
+                llamada = tc
+            else:  # toda llamada necesita respuesta; las demás se posponen
+                mensajes.append(ToolMessage(
+                    content="No ejecutada: la solicitud de OC se atiende sola en este turno.",
+                    name=tc["name"], tool_call_id=tc["id"]))
+
+        def no_se_puede(motivo: str) -> dict:
+            mensajes.append(_respuesta_oc(f"NO SE PUEDE SOLICITAR: {motivo}", llamada["id"]))
+            return {"messages": mensajes, "oc_pendiente": None}
+
+        try:
+            args = EntradaSolicitudOC(**llamada["args"])
+        except ValidationError as e:
+            return no_se_puede(mensaje_error_herramienta(e))
+
+        usuario, cot = estado.get("usuario"), estado.get("cotizacion")
+        if not usuario:
+            return no_se_puede("no hay un usuario validado en esta conversación.")
+        if not cot or not cot.get("recomendado"):
+            return no_se_puede("no hay una cotización vigente con proveedor recomendado.")
+        if cot["total_usd"] > config.TOPE_OC_USD:
+            return no_se_puede(
+                f"el total de {cot['total_usd']:,.2f} USD supera el tope de "
+                f"{config.TOPE_OC_USD:,.0f} USD; requiere la firma del Gerente de Planta.")
+        limite = _ahora() - timedelta(hours=config.VENTANA_DUPLICADOS_H)
+        for oc in ordenes_de(store, usuario["codigo"]):
+            if oc["refaccion"] == cot["refaccion"] and datetime.fromisoformat(oc["fecha"]) > limite:
+                return no_se_puede(
+                    f"ya existe la {oc['numero_oc']} para {oc['refaccion']} de este usuario "
+                    f"en las últimas {config.VENTANA_DUPLICADOS_H} h (posible duplicado).")
+
+        pendiente = {   # todos los datos vienen del estado (código), no del modelo
+            "tool_call_id": llamada["id"],
+            "codigo_solicitante": usuario["codigo"],
+            "solicitante": usuario["nombre"],
+            "planta": usuario["planta"],
+            "refaccion": cot["refaccion"],
+            "cantidad": cot["cantidad"],
+            "proveedor": cot["recomendado"],
+            "precio_unit_usd": cot["precio_unit_usd"],
+            "total_usd": cot["total_usd"],
+            "puntaje": cot["puntaje"],
+            "prioridad": args.prioridad,
+            "justificacion": args.justificacion,
+        }
+        return {"messages": mensajes, "oc_pendiente": pendiente}
+
+    def enrutar_revision(estado: EstadoAPRA) -> Literal["aprobacion", "agente"]:
+        return "aprobacion" if estado.get("oc_pendiente") else "agente"
+
+    # --- Nodo: aprobación humana (el grafo se PAUSA aquí) ---
+    def aprobacion(estado: EstadoAPRA) -> dict:
+        oc = estado["oc_pendiente"]
+        resumen = {k: v for k, v in oc.items() if k != "tool_call_id"}
+        decision = interrupt({"tipo": "aprobacion_oc", "oc": resumen})  # ⏸ espera al humano
+
+        aprobador = str(decision.get("aprobador", "")).strip().upper()
+        if aprobador != config.APROBADOR_AUTORIZADO:
+            motivo = f"el código {aprobador or '(vacío)'} no está autorizado para aprobar."
+        elif not decision.get("aprobado"):
+            motivo = decision.get("comentario") or "el Jefe de Compras la rechazó."
+        else:
+            return {"oc_pendiente": {**oc, "aprobado_por": aprobador}}
+
+        return {"messages": [_respuesta_oc(f"RECHAZADA: {motivo}", oc["tool_call_id"])],
+                "oc_pendiente": None}
+
+    def enrutar_aprobacion(estado: EstadoAPRA) -> Literal["registrar_oc", "agente"]:
+        return "registrar_oc" if estado.get("oc_pendiente") else "agente"
+
+    # --- Nodo: registrar la OC aprobada (memoria de largo plazo) ---
+    def registrar_oc(estado: EstadoAPRA) -> dict:
+        oc = estado["oc_pendiente"]
+        total_previas = len(store.search(NS_ORDENES, limit=10_000))
+        numero = f"OC-{total_previas + 1:04d}"
+        registro = {k: v for k, v in oc.items() if k != "tool_call_id"}
+        registro.update({"numero_oc": numero, "fecha": _ahora().isoformat(), "estatus": "aprobada"})
+        store.put(NS_ORDENES + (oc["codigo_solicitante"],), numero, registro)
+        texto = (f"APROBADA: {numero} · {oc['cantidad']} × {oc['refaccion']} con {oc['proveedor']} · "
+                 f"total {oc['total_usd']:,.2f} USD · prioridad {oc['prioridad']} · "
+                 f"aprobó {oc['aprobado_por']}.")
+        return {"messages": [_respuesta_oc(texto, oc["tool_call_id"])], "oc_pendiente": None}
+
     g = StateGraph(EstadoAPRA)
     g.add_node("agente", agente)
-    g.add_node("herramientas", ToolNode(HERRAMIENTAS, handle_tool_errors=mensaje_error_herramienta))
+    g.add_node("herramientas", ToolNode(HERRAMIENTAS_LECTURA, handle_tool_errors=mensaje_error_herramienta))
     g.add_node("actualizar_estado", actualizar_estado)
+    g.add_node("revisar_oc", revisar_oc)
+    g.add_node("aprobacion", aprobacion)
+    g.add_node("registrar_oc", registrar_oc)
 
     g.add_edge(START, "agente")
-    g.add_conditional_edges("agente", debe_usar_herramienta, ["herramientas", END])
+    g.add_conditional_edges("agente", enrutar_agente, ["herramientas", "revisar_oc", END])
     g.add_edge("herramientas", "actualizar_estado")
     g.add_edge("actualizar_estado", "agente")
-    return g.compile(checkpointer=checkpointer)
+    g.add_conditional_edges("revisar_oc", enrutar_revision, ["aprobacion", "agente"])
+    g.add_conditional_edges("aprobacion", enrutar_aprobacion, ["registrar_oc", "agente"])
+    g.add_edge("registrar_oc", "agente")
+    return g.compile(checkpointer=checkpointer, store=store)
 
 
 if __name__ == "__main__":
-    # python -m apra.graph  → guarda el diagrama Mermaid generado desde el código
     from langchain_core.runnables import RunnableLambda
 
-    grafo = construir_grafo(modelo=RunnableLambda(lambda x: x))  # el modelo no importa para dibujar
+    grafo = construir_grafo(modelo=RunnableLambda(lambda x: x))
     mermaid = grafo.get_graph().draw_mermaid()
     (config.RAIZ / "docs" / "grafo.mmd").write_text(mermaid, encoding="utf-8")
     print(mermaid)

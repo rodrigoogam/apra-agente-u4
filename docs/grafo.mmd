@@ -8,12 +8,21 @@ graph TD;
 	agente(agente)
 	herramientas(herramientas<hr/><small><em>__tools = validar_usuario, consultar_politica, cotizar_refaccion</em></small>)
 	actualizar_estado(actualizar_estado)
+	revisar_oc(revisar_oc)
+	aprobacion(aprobacion)
+	registrar_oc(registrar_oc)
 	__end__([<p>__end__</p>]):::last
 	__start__ --> agente;
 	actualizar_estado --> agente;
 	agente -.-> __end__;
 	agente -.-> herramientas;
+	agente -.-> revisar_oc;
+	aprobacion -.-> agente;
+	aprobacion -.-> registrar_oc;
 	herramientas --> actualizar_estado;
+	registrar_oc --> agente;
+	revisar_oc -.-> agente;
+	revisar_oc -.-> aprobacion;
 	classDef default fill:#f2f0ff,line-height:1.2
 	classDef first fill-opacity:0
 	classDef last fill:#bfb6fc

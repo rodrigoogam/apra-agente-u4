@@ -1,0 +1,4 @@
+# Una sola regla de fin de línea para todo el repo (evita avisos LF/CRLF)
+* text=auto eol=lf
+*.png binary
+*.sqlite binary

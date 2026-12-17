@@ -118,3 +118,28 @@ def cotizar_refaccion(refaccion: str, cantidad: int) -> dict:
 
 
 HERRAMIENTAS_LECTURA = [validar_usuario, consultar_politica, cotizar_refaccion]
+
+
+# ---------------- Acción irreversible: solicitar la OC ----------------
+class EntradaSolicitudOC(BaseModel):
+    prioridad: Literal["Crítica", "Alta", "Media"] = Field(
+        description="Crítica: equipo parado o riesgo de seguridad. Alta: equipo degradado. "
+                    "Media: mantenimiento preventivo."
+    )
+    justificacion: str = Field(
+        min_length=5, max_length=300,
+        description="Qué equipo está afectado y qué pasó, en una frase.",
+    )
+
+
+@tool(args_schema=EntradaSolicitudOC)
+def solicitar_oc(prioridad: str, justificacion: str) -> str:
+    """Solicita generar la orden de compra de la ÚLTIMA cotización de esta conversación.
+
+    Úsala solo cuando el usuario confirme que quiere la orden. Tú solo indicas la
+    prioridad y la justificación: el proveedor, la cantidad y el total los toma el
+    sistema de la cotización calculada. La orden pasa por la aprobación del Jefe de
+    Compras; no digas que quedó registrada hasta recibir el número de OC.
+    """
+    # Nunca se ejecuta: el grafo desvía esta llamada a los nodos revisar_oc → aprobacion.
+    raise RuntimeError("solicitar_oc la maneja el grafo, no el ToolNode")
