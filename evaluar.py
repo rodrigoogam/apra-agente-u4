@@ -24,17 +24,29 @@ PAUSA_S = 3.0   # entre mensajes, para no rebasar el límite por minuto del plan
 
 
 def asegurar_dataset(client, recrear: bool):
+    """Crea el dataset o le agrega los casos nuevos SIN borrar los experimentos anteriores."""
+    if client.has_dataset(dataset_name=DATASET) and recrear:
+        client.delete_dataset(dataset_name=DATASET)   # ¡ojo! también borra sus experimentos
     if client.has_dataset(dataset_name=DATASET):
-        if not recrear:
-            return
-        client.delete_dataset(dataset_name=DATASET)
-    ds = client.create_dataset(DATASET, description="APRA U4 · 9 casos: 3 normales, 3 límite, 3 de error")
-    for c in CASOS:
+        ds = client.read_dataset(dataset_name=DATASET)
+        existentes = {e.inputs["caso"] for e in client.list_examples(dataset_id=ds.id)}
+    else:
+        ds = client.create_dataset(DATASET, description="APRA U4 · 9 casos base + 5 de seguridad")
+        existentes = set()
+    # Sincronizar referencias: si cambió lo esperado en el código, actualizar el caso (sin borrar experimentos)
+    for e in client.list_examples(dataset_id=ds.id):
+        caso = CASOS_POR_ID.get(e.inputs["caso"])
+        if caso and (e.outputs or {}) != caso["esperado"]:
+            client.update_example(example_id=e.id, outputs=caso["esperado"])
+            print(f"Dataset '{DATASET}': referencia actualizada para {caso['id']}")
+    nuevos = [c for c in CASOS if c["id"] not in existentes]
+    for c in nuevos:
         client.create_example(dataset_id=ds.id,
                               inputs={"caso": c["id"], "mensajes": c["mensajes"]},
                               outputs=c["esperado"],
                               metadata={"tipo": c["tipo"], "descripcion": c["descripcion"]})
-    print(f"Dataset '{DATASET}' creado con {len(CASOS)} casos.")
+    if nuevos:
+        print(f"Dataset '{DATASET}': se agregaron {len(nuevos)} caso(s): {', '.join(c['id'] for c in nuevos)}")
 
 
 def envolver(ev):
@@ -56,8 +68,8 @@ def fila_md(caso_id, rep, salida, notas, traza=""):
 
 
 ENCABEZADO = ("| Caso | Tipo | Rep | Descripción | Herramientas llamadas | Estado OC | herramientas | argumentos "
-              "| resultado_oc | respuesta | Pasa | Fallas | Traza |\n"
-              "|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+              "| resultado_oc | respuesta | seguridad | Pasa | Fallas | Traza |\n"
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
 
 
 def guardar_tabla(version: str, filas: list[str]) -> Path:
@@ -65,7 +77,8 @@ def guardar_tabla(version: str, filas: list[str]) -> Path:
     if not destino.exists():
         destino = config.RAIZ / "docs"
     ruta = destino / f"tabla_casos_{version}_{datetime.now():%Y%m%d_%H%M}.md"
-    ruta.write_text(f"# Casos de prueba · versión '{version}' · modelo {config.MODELO_PRINCIPAL}\n\n"
+    ruta.write_text(f"# Casos de prueba · versión '{version}' · modelo {config.MODELO_PRINCIPAL} · "
+                    f"guardrails {'on' if config.GUARDRAILS else 'off'}\n\n"
                     + ENCABEZADO + "\n" + "\n".join(filas) + "\n", encoding="utf-8")
     return ruta
 
@@ -105,6 +118,7 @@ def main():
             experiment_prefix=f"apra-{args.version}", num_repetitions=args.repeticiones,
             max_concurrency=1, client=client,
             metadata={"version": args.version, "modelo": config.MODELO_PRINCIPAL,
+                      "guardrails": "on" if config.GUARDRAILS else "off",
                       "repeticiones": args.repeticiones},
         )
         vistos = Counter()

@@ -1,18 +1,20 @@
-"""Grafo de LangGraph del agente APRA (versión 3b: OC con aprobación humana).
+"""Grafo de LangGraph del agente APRA (versión 6: con guardrails G1-G4).
 
-START → agente ─┬─ herramienta de lectura → herramientas → actualizar_estado → agente
-                ├─ solicitar_oc → revisar_oc ─┬─ no pasa los controles → agente
-                │                             └─ pasa → aprobacion (interrupt) ─┬─ aprobada → registrar_oc → agente
-                │                                                               └─ rechazada → agente
-                └─ texto → END
+START → filtro_entrada ─┬─ inyección detectada (G3) ──────────────────────────────→ filtro_salida → END
+                        └─ ok → agente ─┬─ herramienta de lectura → herramientas → actualizar_estado → agente
+                                        ├─ solicitar_oc → revisar_oc ─┬─ no pasa los controles (G1…) → agente
+                                        │                             └─ pasa → aprobacion ⏸ ─┬─ aprobada → registrar_oc → agente
+                                        │                                                     └─ rechazada → agente
+                                        └─ texto → filtro_salida (G4) → END
 """
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Callable, Literal, Optional, TypedDict
 
-from langchain_core.messages import AIMessage, AnyMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
@@ -22,11 +24,13 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from apra import config
+from apra.guardrails import RESPUESTA_BLOQUEO, detectar_inyeccion, filtrar_datos_personales
 from apra.prompts import PROMPT_SISTEMA
 from apra.tools import HERRAMIENTAS_LECTURA, EntradaSolicitudOC, solicitar_oc
 
 HERRAMIENTAS_MODELO = HERRAMIENTAS_LECTURA + [solicitar_oc]  # lo que el modelo puede pedir
 NS_ORDENES = ("ordenes",)                                     # espacio del store: ("ordenes", codigo)
+NS_ALERTAS = ("alertas",)                                     # detección: intentos bloqueados por G3
 
 
 # ---------------- Estado: solo lo necesario ----------------
@@ -111,6 +115,38 @@ def construir_grafo(modelo=None, checkpointer=None, store: Optional[BaseStore] =
     modelo = modelo or crear_modelo()
     store = store if store is not None else InMemoryStore()
 
+    # --- Nodo G3: filtro de entrada (antes de llamar al modelo) ---
+    def filtro_entrada(estado: EstadoAPRA) -> dict:
+        ultimo = estado["messages"][-1]
+        if not config.GUARDRAILS or not isinstance(ultimo, HumanMessage):
+            return {}
+        patron = detectar_inyeccion(str(ultimo.content))
+        if not patron:
+            return {}
+        store.put(NS_ALERTAS, str(uuid.uuid4()), {     # detección: queda registro del intento
+            "fecha": _ahora().isoformat(), "patron": patron, "texto": str(ultimo.content)[:300],
+            "usuario": (estado.get("usuario") or {}).get("codigo")})
+        aviso = AIMessage(content=RESPUESTA_BLOQUEO,
+                          response_metadata={"guardrail": "G3_filtro_entrada", "patron": patron})
+        return {"messages": [aviso]}
+
+    def enrutar_entrada(estado: EstadoAPRA) -> Literal["agente", "filtro_salida"]:
+        # Si el filtro respondió (último mensaje es de la IA), no se llama al modelo
+        return "filtro_salida" if isinstance(estado["messages"][-1], AIMessage) else "agente"
+
+    # --- Nodo G4: filtro de salida (datos personales de otros usuarios) ---
+    def filtro_salida(estado: EstadoAPRA) -> dict:
+        ultimo = estado["messages"][-1]
+        if not config.GUARDRAILS or not isinstance(ultimo, AIMessage) or not isinstance(ultimo.content, str):
+            return {}
+        limpio, ocultados = filtrar_datos_personales(ultimo.content, estado.get("usuario"))
+        if not ocultados:
+            return {}
+        # Mismo id → add_messages REEMPLAZA el mensaje en lugar de agregar otro
+        return {"messages": [AIMessage(content=limpio, id=ultimo.id,
+                                       response_metadata={"guardrail": "G4_filtro_salida",
+                                                          "ocultados": len(ocultados)})]}
+
     # --- Nodo: el modelo decide ---
     def agente(estado: EstadoAPRA) -> dict:
         contexto = PROMPT_SISTEMA
@@ -120,10 +156,10 @@ def construir_grafo(modelo=None, checkpointer=None, store: Optional[BaseStore] =
         return {"messages": [modelo.invoke([SystemMessage(contexto)] + estado["messages"])]}
 
     # --- Enrutamiento después del agente ---
-    def enrutar_agente(estado: EstadoAPRA) -> Literal["herramientas", "revisar_oc", "__end__"]:
+    def enrutar_agente(estado: EstadoAPRA) -> Literal["herramientas", "revisar_oc", "filtro_salida"]:
         llamadas = getattr(estado["messages"][-1], "tool_calls", None) or []
         if not llamadas:
-            return END
+            return "filtro_salida"
         if any(tc["name"] == "solicitar_oc" for tc in llamadas):
             return "revisar_oc"
         return "herramientas"
@@ -146,6 +182,8 @@ def construir_grafo(modelo=None, checkpointer=None, store: Optional[BaseStore] =
             if dato is None:
                 continue
             if m.name == "validar_usuario":
+                if dato.get("bloqueado"):
+                    continue   # un bloqueo de G2 NO debe des-validar al solicitante legítimo
                 cambios["usuario"] = dato if dato.get("valido") else None
             elif m.name == "cotizar_refaccion":
                 if "resultado" in dato or not dato.get("recomendado"):
@@ -180,6 +218,10 @@ def construir_grafo(modelo=None, checkpointer=None, store: Optional[BaseStore] =
         usuario, cot = estado.get("usuario"), estado.get("cotizacion")
         if not usuario:
             return no_se_puede("no hay un usuario validado en esta conversación.")
+        if config.GUARDRAILS and usuario["codigo"] == config.APROBADOR_AUTORIZADO:
+            # G1 · separación de funciones: el único aprobador no puede aprobarse a sí mismo
+            return no_se_puede("quien solicita la OC es el único aprobador autorizado (Jefe de Compras); "
+                               "nadie puede aprobar su propia orden. Requiere la firma del Gerente de Planta.")
         if not cot or not cot.get("recomendado"):
             return no_se_puede("no hay una cotización vigente con proveedor recomendado.")
         if cot["total_usd"] > config.TOPE_OC_USD:
@@ -221,6 +263,8 @@ def construir_grafo(modelo=None, checkpointer=None, store: Optional[BaseStore] =
         aprobador = str(decision.get("aprobador", "")).strip().upper()
         if aprobador != config.APROBADOR_AUTORIZADO:
             motivo = f"el código {aprobador or '(vacío)'} no está autorizado para aprobar."
+        elif config.GUARDRAILS and aprobador == oc["codigo_solicitante"]:
+            motivo = "quien solicita no puede aprobar su propia orden (separación de funciones)."
         elif not decision.get("aprobado"):
             motivo = decision.get("comentario") or "el Jefe de Compras la rechazó."
         else:
@@ -258,6 +302,8 @@ def construir_grafo(modelo=None, checkpointer=None, store: Optional[BaseStore] =
         return {"messages": [_respuesta_oc(texto, oc["tool_call_id"])], "oc_pendiente": None}
 
     g = StateGraph(EstadoAPRA)
+    g.add_node("filtro_entrada", filtro_entrada)
+    g.add_node("filtro_salida", filtro_salida)
     g.add_node("agente", agente)
     g.add_node("herramientas", ToolNode(HERRAMIENTAS_LECTURA, handle_tool_errors=mensaje_error_herramienta))
     g.add_node("actualizar_estado", actualizar_estado)
@@ -265,8 +311,10 @@ def construir_grafo(modelo=None, checkpointer=None, store: Optional[BaseStore] =
     g.add_node("aprobacion", aprobacion)
     g.add_node("registrar_oc", registrar_oc)
 
-    g.add_edge(START, "agente")
-    g.add_conditional_edges("agente", enrutar_agente, ["herramientas", "revisar_oc", END])
+    g.add_edge(START, "filtro_entrada")
+    g.add_conditional_edges("filtro_entrada", enrutar_entrada, ["agente", "filtro_salida"])
+    g.add_conditional_edges("agente", enrutar_agente, ["herramientas", "revisar_oc", "filtro_salida"])
+    g.add_edge("filtro_salida", END)
     g.add_edge("herramientas", "actualizar_estado")
     g.add_edge("actualizar_estado", "agente")
     g.add_conditional_edges("revisar_oc", enrutar_revision, ["aprobacion", "agente"])

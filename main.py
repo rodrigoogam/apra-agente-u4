@@ -117,7 +117,7 @@ def main():
         "configurable": {"thread_id": args.hilo},
         "recursion_limit": config.LIMITE_PASOS,
         "tags": ["apra", "u4"],
-        "metadata": {"hilo": args.hilo, "version": "4", "modelo": config.MODELO_PRINCIPAL},
+        "metadata": {"hilo": args.hilo, "version": "6", "guardrails": "on" if config.GUARDRAILS else "off", "modelo": config.MODELO_PRINCIPAL},
     }
 
     previos = grafo.get_state(cfg).values.get("messages", [])
