@@ -2,6 +2,7 @@
 
 Uso:  python main.py               (conversación "demo")
       python main.py --hilo C1     (otra conversación; la memoria se guarda por hilo)
+      python main.py --sincronizar (reintenta en Google Sheets las OC que quedaron pendientes)
 Escribe 'salir' para terminar.
 """
 import argparse
@@ -18,7 +19,8 @@ from langgraph.store.sqlite import SqliteStore                             # noq
 from langgraph.types import Command                                        # noqa: E402
 
 from apra import config                                                    # noqa: E402
-from apra.graph import construir_grafo                                     # noqa: E402
+from apra.graph import construir_grafo, sincronizar_pendientes            # noqa: E402
+from apra.mcp_zapier import registrar_oc_en_sheets                         # noqa: E402
 
 
 def texto(msg) -> str:
@@ -88,6 +90,8 @@ def atender_pausas(grafo, cfg) -> bool:
 def main():
     ap = argparse.ArgumentParser(description="Chat de APRA")
     ap.add_argument("--hilo", default="demo", help="identificador de la conversación (thread_id)")
+    ap.add_argument("--sincronizar", action="store_true",
+                    help="reintenta en Google Sheets las OC aprobadas que quedaron pendientes")
     args = ap.parse_args()
 
     # Dos conexiones al mismo archivo: una para la memoria de corto plazo (checkpointer)
@@ -97,12 +101,23 @@ def main():
     conexion_store = sqlite3.connect(config.RUTA_MEMORIA, check_same_thread=False, isolation_level=None)
     store = SqliteStore(conexion_store)
     store.setup()
-    grafo = construir_grafo(checkpointer=SqliteSaver(conexion), store=store)
+
+    if args.sincronizar:
+        resultados = sincronizar_pendientes(store, registrar_oc_en_sheets)
+        if not resultados:
+            print("No hay órdenes pendientes de sincronizar.")
+        for numero, res in resultados:
+            print(f"  {numero}: " + ("✅ registrada en Google Sheets" if res.get("ok") else f"❌ {res.get('motivo')}"))
+        conexion.close(); conexion_store.close()
+        return
+
+    grafo = construir_grafo(checkpointer=SqliteSaver(conexion), store=store,
+                            registrar_externo=registrar_oc_en_sheets)
     cfg = {
         "configurable": {"thread_id": args.hilo},
         "recursion_limit": config.LIMITE_PASOS,
         "tags": ["apra", "u4"],
-        "metadata": {"hilo": args.hilo, "version": "3b", "modelo": config.MODELO_PRINCIPAL},
+        "metadata": {"hilo": args.hilo, "version": "4", "modelo": config.MODELO_PRINCIPAL},
     }
 
     previos = grafo.get_state(cfg).values.get("messages", [])
