@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Literal, Optional, TypedDict
+from typing import Annotated, Callable, Literal, Optional, TypedDict
 
 from langchain_core.messages import AIMessage, AnyMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
@@ -78,8 +78,36 @@ def ordenes_de(store: BaseStore, codigo: str) -> list[dict]:
     return [it.value for it in store.search(NS_ORDENES + (codigo,), limit=1000)]
 
 
+RegistroExterno = Callable[[dict], dict]   # recibe la OC; regresa {"ok": bool, "motivo"/"detalle": str}
+
+
+def _registrar_afuera(registrar_externo: Optional[RegistroExterno], registro: dict) -> dict:
+    """Llama al servicio externo (Google Sheets vía MCP) sin dejar que una falla tumbe el grafo."""
+    if registrar_externo is None:
+        return {"ok": False, "motivo": "registro externo no configurado"}
+    try:
+        return registrar_externo(registro)
+    except Exception as e:  # defensa extra: el registrador ya no debería lanzar
+        return {"ok": False, "motivo": f"{type(e).__name__}: {e}"[:200]}
+
+
+def sincronizar_pendientes(store: BaseStore, registrar_externo: RegistroExterno) -> list[tuple[str, dict]]:
+    """Recuperación manual: reintenta en Sheets las OC aprobadas que quedaron pendientes."""
+    resultados = []
+    for item in store.search(NS_ORDENES, limit=10_000):
+        oc = item.value
+        if oc.get("sheets") == "sincronizada":
+            continue
+        res = _registrar_afuera(registrar_externo, oc)
+        oc = {**oc, "sheets": "sincronizada" if res.get("ok") else f"pendiente: {res.get('motivo')}"}
+        store.put(item.namespace, item.key, oc)
+        resultados.append((oc["numero_oc"], res))
+    return resultados
+
+
 # ---------------- Grafo ----------------
-def construir_grafo(modelo=None, checkpointer=None, store: Optional[BaseStore] = None):
+def construir_grafo(modelo=None, checkpointer=None, store: Optional[BaseStore] = None,
+                    registrar_externo: Optional[RegistroExterno] = None):
     modelo = modelo or crear_modelo()
     store = store if store is not None else InMemoryStore()
 
@@ -204,17 +232,29 @@ def construir_grafo(modelo=None, checkpointer=None, store: Optional[BaseStore] =
     def enrutar_aprobacion(estado: EstadoAPRA) -> Literal["registrar_oc", "agente"]:
         return "registrar_oc" if estado.get("oc_pendiente") else "agente"
 
-    # --- Nodo: registrar la OC aprobada (memoria de largo plazo) ---
+    # --- Nodo: registrar la OC aprobada (store local + Google Sheets vía MCP) ---
     def registrar_oc(estado: EstadoAPRA) -> dict:
         oc = estado["oc_pendiente"]
         total_previas = len(store.search(NS_ORDENES, limit=10_000))
         numero = f"OC-{total_previas + 1:04d}"
         registro = {k: v for k, v in oc.items() if k != "tool_call_id"}
-        registro.update({"numero_oc": numero, "fecha": _ahora().isoformat(), "estatus": "aprobada"})
-        store.put(NS_ORDENES + (oc["codigo_solicitante"],), numero, registro)
+        registro.update({"numero_oc": numero, "fecha": _ahora().isoformat(), "estatus": "aprobada",
+                         "sheets": "pendiente"})
+        clave = NS_ORDENES + (oc["codigo_solicitante"],)
+        store.put(clave, numero, registro)            # 1) primero local: la OC ya no se pierde
+
+        externo = _registrar_afuera(registrar_externo, registro)   # 2) después el servicio externo
+        registro["sheets"] = "sincronizada" if externo.get("ok") else f"pendiente: {externo.get('motivo')}"
+        store.put(clave, numero, registro)
+
         texto = (f"APROBADA: {numero} · {oc['cantidad']} × {oc['refaccion']} con {oc['proveedor']} · "
                  f"total {oc['total_usd']:,.2f} USD · prioridad {oc['prioridad']} · "
                  f"aprobó {oc['aprobado_por']}.")
+        if externo.get("ok"):
+            texto += " Registrada en Google Sheets."
+        else:
+            texto += (" AVISO: no se pudo registrar en Google Sheets "
+                      f"({externo.get('motivo')}); la OC quedó guardada y pendiente de sincronizar.")
         return {"messages": [_respuesta_oc(texto, oc["tool_call_id"])], "oc_pendiente": None}
 
     g = StateGraph(EstadoAPRA)
