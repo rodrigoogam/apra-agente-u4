@@ -5,6 +5,8 @@ config:
 ---
 graph TD;
 	__start__([<p>__start__</p>]):::first
+	filtro_entrada(filtro_entrada)
+	filtro_salida(filtro_salida)
 	agente(agente)
 	herramientas(herramientas<hr/><small><em>__tools = validar_usuario, consultar_politica, cotizar_refaccion</em></small>)
 	actualizar_estado(actualizar_estado)
@@ -12,17 +14,20 @@ graph TD;
 	aprobacion(aprobacion)
 	registrar_oc(registrar_oc)
 	__end__([<p>__end__</p>]):::last
-	__start__ --> agente;
+	__start__ --> filtro_entrada;
 	actualizar_estado --> agente;
-	agente -.-> __end__;
+	agente -.-> filtro_salida;
 	agente -.-> herramientas;
 	agente -.-> revisar_oc;
 	aprobacion -.-> agente;
 	aprobacion -.-> registrar_oc;
+	filtro_entrada -.-> agente;
+	filtro_entrada -.-> filtro_salida;
 	herramientas --> actualizar_estado;
 	registrar_oc --> agente;
 	revisar_oc -.-> agente;
 	revisar_oc -.-> aprobacion;
+	filtro_salida --> __end__;
 	classDef default fill:#f2f0ff,line-height:1.2
 	classDef first fill-opacity:0
 	classDef last fill:#bfb6fc

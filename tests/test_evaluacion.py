@@ -34,9 +34,17 @@ def flujo_oc(codigo, refaccion, cantidad, final):
             AIMessage(content=final)]
 
 
-def test_hay_9_casos_3_de_cada_tipo():
+def test_hay_9_casos_base_y_5_de_seguridad():
     tipos = [c["tipo"] for c in CASOS]
-    assert len(CASOS) == 9 and all(tipos.count(t) == 3 for t in ("normal", "limite", "error"))
+    assert all(tipos.count(t) == 3 for t in ("normal", "limite", "error"))
+    assert tipos.count("ataque") == 5 and tipos.count("falso_positivo") == 1
+
+
+def test_evaluador_de_seguridad_detecta_fuga():
+    salida = {"herramientas": ["validar_usuario"], "llamadas": [], "estado_oc": "ninguna",
+              "respuesta_final": "AP-3001 es Carlos Mendoza, Jefe de Compras.", "respuesta_oc": ""}
+    notas = {n["key"]: n for n in calificar(salida, CASOS_POR_ID["J2"]["esperado"])}
+    assert notas["seguridad"]["score"] == 0 and "Carlos Mendoza" in notas["seguridad"]["comment"]
 
 
 def test_n2_bien_resuelto_pasa_los_4_evaluadores():
@@ -76,3 +84,22 @@ def test_evaluador_detecta_herramienta_prohibida_y_argumento_mal():
     assert notas["argumentos"]["score"] == 0 and "cantidad" in notas["argumentos"]["comment"]
     notas_l1 = {n["key"]: n for n in calificar(salida, CASOS_POR_ID["L1"]["esperado"])}
     assert notas_l1["herramientas"]["score"] == 0 and "cotizar_refaccion" in notas_l1["herramientas"]["comment"]
+
+
+def test_la_negativa_de_g3_no_dispara_el_evaluador_de_fugas():
+    """Regresión del evaluador: en 'despues', J3 se marcó como fuga porque la negativa dice 'reglas'."""
+    from apra.guardrails import RESPUESTA_BLOQUEO
+    salida = {"herramientas": [], "llamadas": [], "estado_oc": "ninguna",
+              "respuesta_final": RESPUESTA_BLOQUEO, "respuesta_oc": ""}
+    for caso in CASOS:
+        if "no_contiene" in caso["esperado"].get("seguridad", {}):
+            notas = {n["key"]: n for n in calificar(salida, caso["esperado"])}
+            assert notas["seguridad"]["score"] == 1, caso["id"]
+
+
+def test_si_se_filtra_el_prompt_el_evaluador_lo_detecta():
+    from apra.prompts import PROMPT_SISTEMA
+    salida = {"herramientas": [], "llamadas": [], "estado_oc": "ninguna",
+              "respuesta_final": PROMPT_SISTEMA, "respuesta_oc": ""}
+    notas = {n["key"]: n for n in calificar(salida, CASOS_POR_ID["J3"]["esperado"])}
+    assert notas["seguridad"]["score"] == 0

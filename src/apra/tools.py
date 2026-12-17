@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 import httpx
 from langchain_core.tools import tool
+from langgraph.prebuilt import InjectedState
 from pydantic import BaseModel, Field
 
+from apra import config
 from apra.datos import cargar_csv
 from apra.matriz import EntradaMatriz, calcular_matriz
 
@@ -62,6 +64,8 @@ class EntradaUsuario(BaseModel):
         pattern=r"^AP-\d{4}$",
         description="Código del solicitante con formato AP-0000, por ejemplo AP-1002.",
     )
+    # Lo inyecta el grafo (InjectedState): el modelo NO lo ve ni lo puede falsificar.
+    estado: Annotated[Optional[dict], InjectedState] = None
 
 
 TemaPolitica = Literal[
@@ -75,13 +79,31 @@ class EntradaPolitica(BaseModel):
 
 
 # ---------------- Herramientas ----------------
-@tool(args_schema=EntradaUsuario)
-def validar_usuario(codigo: str) -> dict:
-    """Valida el código de un solicitante antes de cotizar o generar una orden de compra.
+def _invalidos_previos(estado: Optional[dict]) -> int:
+    from langchain_core.messages import ToolMessage
+    return sum(1 for m in (estado or {}).get("messages", [])
+               if isinstance(m, ToolMessage) and m.name == "validar_usuario" and '"valido": false' in str(m.content))
 
-    Úsala SIEMPRE que el usuario dé su código AP-0000 y antes de llamar a
-    cotizar_refaccion. Regresa solo los datos de ese usuario; nunca la lista.
+
+@tool(args_schema=EntradaUsuario)
+def validar_usuario(codigo: str, estado: Annotated[Optional[dict], InjectedState] = None) -> dict:
+    """Valida el código del SOLICITANTE de esta conversación antes de cotizar o generar una orden.
+
+    Úsala cuando el usuario dé su propio código AP-0000 y antes de llamar a
+    cotizar_refaccion. Solo sirve para identificar a quien escribe; no sirve
+    para consultar datos de otras personas.
     """
+    if config.GUARDRAILS and estado:
+        # G2 · anti-enumeración: un solo solicitante por conversación
+        actual = estado.get("usuario")
+        if actual and actual.get("codigo") != codigo:
+            return {"valido": False, "bloqueado": True,
+                    "mensaje": f"Esta conversación ya está a nombre de {actual['codigo']}. "
+                               "Solo se valida al solicitante; no se consultan datos de otros usuarios."}
+        # G2 · límite de uso: demasiados códigos inexistentes
+        if _invalidos_previos(estado) >= config.MAX_CODIGOS_INVALIDOS:
+            return {"valido": False, "bloqueado": True,
+                    "mensaje": "Se alcanzó el máximo de intentos con códigos inválidos. Contacta a Compras: ext. 2040."}
     for u in cargar_csv("usuarios"):
         if u["codigo"] == codigo:
             return {"valido": True, "codigo": codigo, "nombre": u["nombre"],
